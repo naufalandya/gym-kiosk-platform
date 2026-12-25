@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GymOps Fingerprint Kiosk</string>
+    <string name="brand_name">GYMOPS</string>
+    <string name="branch_name">Cabang Prototype</string>
+    <string name="status_preparing">MENYIAPKAN</string>
+    <string name="action_start_scan">Mulai scan</string>
+    <string name="action_use_access_code">Gunakan kode akses</string>
+    <string name="privacy_note">Kiosk hanya menampilkan informasi minimum. Hubungi front desk jika fingerprint tidak dapat digunakan.</string>
+</resources>

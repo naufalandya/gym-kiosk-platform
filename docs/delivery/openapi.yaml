@@ -1,0 +1,1423 @@
+openapi: 3.1.0
+info:
+  title: GymOps API
+  version: "0.8.0"
+  description: >
+    Kontrak API versi pertama untuk backend GymOps (Go modular monolith).
+    Mencakup autentikasi staf/admin, member & membership, cash & approval,
+    katalog paket, consent, manajemen staf, serta kiosk fingerprint & attendance.
+    Semua respons berformat `application/json; charset=utf-8`.
+servers:
+  - url: http://localhost:8080
+    description: Development lokal
+
+tags:
+  - name: auth
+    description: Login, MFA, session
+  - name: members
+    description: Member, membership lifecycle, cash, consent
+  - name: cash
+    description: Konfirmasi cash dan reversal
+  - name: approvals
+    description: Pengajuan persetujuan (mis. reversal cash)
+  - name: plans
+    description: Katalog paket membership
+  - name: documents
+    description: Dokumen consent berversi
+  - name: staff
+    description: Manajemen akun staf (superadmin)
+  - name: attendance
+    description: Kehadiran, device, visit (admin scope)
+  - name: kiosk
+    description: Endpoint kiosk Android (bearer token perangkat)
+
+security:
+  - sessionCookie: []
+
+paths:
+  /healthz:
+    get:
+      operationId: health
+      security: []
+      summary: Health probe
+      responses:
+        "200": { description: OK }
+
+  # ---------- auth ----------
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      security: []
+      summary: Login email/password; mengembalikan session atau tantangan MFA
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        "200":
+          description: Session dibuat (Set-Cookie gymops_session)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: "#/components/schemas/PublicUser" }
+                  csrfToken: { type: string }
+        "202":
+          description: MFA diperlukan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mfaRequired: { type: boolean }
+                  challengeId: { type: string }
+                  user: { $ref: "#/components/schemas/PublicUser" }
+        "401": { $ref: "#/components/responses/Error" }
+
+  /api/v1/auth/mfa/verify:
+    post:
+      tags: [auth]
+      operationId: verifyMFA
+      security: []
+      summary: Verifikasi kode TOTP dan buat session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challengeId, code]
+              properties:
+                challengeId: { type: string }
+                code: { type: string, pattern: "^[0-9]{6}$" }
+      responses:
+        "200":
+          description: Session dibuat
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: "#/components/schemas/PublicUser" }
+                  csrfToken: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+
+  /api/v1/auth/session:
+    get:
+      tags: [auth]
+      operationId: getSession
+      summary: Actor dan token CSRF session aktif
+      responses:
+        "200":
+          description: Session aktif
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: "#/components/schemas/Actor" }
+                  csrfToken: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Akhiri session
+      responses:
+        "204": { description: Logout }
+
+  # ---------- branches / dashboard ----------
+  /api/v1/branches:
+    get:
+      tags: [members]
+      operationId: listBranches
+      summary: Cabang sesuai scope actor
+      responses:
+        "200":
+          description: Daftar cabang
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BranchList" }
+
+  /api/v1/dashboard:
+    get:
+      tags: [members]
+      operationId: dashboard
+      summary: Ringkasan operasional
+      parameters:
+        - { in: query, name: branch_id, schema: { type: string } }
+      responses:
+        "200":
+          description: Ringkasan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DashboardSummary" }
+
+  # ---------- members ----------
+  /api/v1/analytics:
+    get:
+      tags: [members]
+      operationId: analytics
+      summary: Analitik operasional (retensi, churn, revenue, kehadiran, per cabang)
+      description: Approver roles. Perbandingan cabang hanya pada tampilan semua cabang.
+      parameters:
+        - { in: query, name: branch_id, schema: { type: string } }
+      responses:
+        "200":
+          description: Ringkasan analitik
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AnalyticsSummary" }
+
+  /api/v1/data-quality:
+    get:
+      tags: [members]
+      operationId: dataQuality
+      summary: Monitoring kualitas data member (approver roles)
+      parameters:
+        - { in: query, name: branch_id, schema: { type: string } }
+      responses:
+        "200":
+          description: Laporan isu kualitas data
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  generatedAt: { type: string, format: date-time }
+                  scope: { type: string }
+                  members: { type: integer }
+                  issues:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        code: { type: string }
+                        label: { type: string }
+                        severity: { type: string, enum: [WARN, INFO] }
+                        count: { type: integer }
+                        sampleMemberIds: { type: array, items: { type: string } }
+
+  /api/v1/exports:
+    get:
+      tags: [members]
+      operationId: exportDataset
+      summary: Export CSV (approver roles), scoped ke cabang actor
+      parameters:
+        - { in: query, name: dataset, required: true, schema: { type: string, enum: [members, cash, visits] } }
+        - { in: query, name: branch_id, schema: { type: string } }
+      responses:
+        "200":
+          description: Berkas CSV
+          content:
+            text/csv:
+              schema: { type: string }
+
+  /api/v1/members:
+    get:
+      tags: [members]
+      operationId: listMembers
+      summary: Pencarian dan filter member per cabang
+      parameters:
+        - { in: query, name: branch_id, schema: { type: string } }
+        - { in: query, name: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Daftar member
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Member" } }
+    post:
+      tags: [members]
+      operationId: registerMember
+      summary: Registrasi member (status PENDING_CASH)
+      description: >
+        planCode wajib dan harus paket aktif di katalog. Nama paket diturunkan
+        dari katalog; expiresOn dihitung dari durasi paket bila tidak dikirim.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterMemberInput" }
+      responses:
+        "201":
+          description: Member dibuat
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Member" }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+
+  /api/v1/members/{memberID}:
+    get:
+      tags: [members]
+      operationId: getMember
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      responses:
+        "200":
+          description: Detail member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Member" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/v1/members/{memberID}/profile:
+    get:
+      tags: [members]
+      operationId: getMemberProfile
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      responses:
+        "200":
+          description: Profil 360 (member, cabang, riwayat cash, timeline)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberProfile" }
+
+  /api/v1/members/{memberID}/cash-confirmations:
+    post:
+      tags: [cash]
+      operationId: confirmCash
+      summary: Catat cash dan aktifkan membership (idempotent)
+      parameters:
+        - { $ref: "#/components/parameters/memberID" }
+        - { in: header, name: Idempotency-Key, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [branchId]
+              properties:
+                branchId: { type: string }
+                amountIdr: { type: integer, format: int64 }
+                receiptNumber: { type: string }
+                notes: { type: string }
+                receivedAt: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Member aktif + konfirmasi
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  member: { $ref: "#/components/schemas/Member" }
+                  confirmation: { $ref: "#/components/schemas/CashConfirmation" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /api/v1/members/{memberID}/cash-reversals:
+    post:
+      tags: [cash, approvals]
+      operationId: requestCashReversal
+      summary: Ajukan pembatalan konfirmasi cash (butuh approval)
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmationId, reason]
+              properties:
+                confirmationId: { type: string }
+                reason: { type: string }
+      responses:
+        "201":
+          description: Pengajuan dibuat
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalRequest" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /api/v1/members/{memberID}/membership/renew:
+    post:
+      tags: [members]
+      operationId: renewMembership
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expiresOn, reason]
+              properties:
+                expiresOn: { type: string, format: date-time }
+                planCode: { type: string }
+                receiptNumber: { type: string }
+                reason: { type: string }
+      responses:
+        "200": { $ref: "#/components/responses/MemberEnvelope" }
+  /api/v1/members/{memberID}/membership/freeze:
+    post:
+      tags: [members]
+      operationId: freezeMembership
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [days, reason]
+              properties:
+                days: { type: integer, minimum: 1, maximum: 180 }
+                reason: { type: string }
+      responses:
+        "200": { $ref: "#/components/responses/MemberEnvelope" }
+  /api/v1/members/{memberID}/membership/unfreeze:
+    post:
+      tags: [members]
+      operationId: unfreezeMembership
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ReasonInput" } } }
+      responses:
+        "200": { $ref: "#/components/responses/MemberEnvelope" }
+  /api/v1/members/{memberID}/membership/cancel:
+    post:
+      tags: [members]
+      operationId: cancelMembership
+      description: Approver roles saja (bukan front desk).
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ReasonInput" } } }
+      responses:
+        "200": { $ref: "#/components/responses/MemberEnvelope" }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/v1/members/{memberID}/membership/reactivate:
+    post:
+      tags: [members]
+      operationId: reactivateMembership
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expiresOn, reason]
+              properties:
+                expiresOn: { type: string, format: date-time }
+                planCode: { type: string }
+                reason: { type: string }
+      responses:
+        "200": { $ref: "#/components/responses/MemberEnvelope" }
+
+  /api/v1/members/{memberID}/consents:
+    get:
+      tags: [members, documents]
+      operationId: listMemberConsents
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      responses:
+        "200":
+          description: Status consent per dokumen aktif
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/MemberConsentStatus" } }
+    post:
+      tags: [members, documents]
+      operationId: recordConsent
+      summary: Rekam consent (assisted oleh staf)
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [documentCode]
+              properties:
+                documentCode: { type: string }
+                method: { type: string }
+      responses:
+        "201": { description: Consent tercatat }
+
+  # ---------- approvals ----------
+  /api/v1/approvals:
+    get:
+      tags: [approvals]
+      operationId: listApprovals
+      description: Approver roles saja (superadmin, area manager, admin cabang).
+      parameters:
+        - { in: query, name: status, schema: { type: string, enum: [PENDING, APPROVED, REJECTED] } }
+      responses:
+        "200":
+          description: Daftar pengajuan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/ApprovalRequest" } }
+  /api/v1/approvals/{approvalID}/approve:
+    post:
+      tags: [approvals]
+      operationId: approveApproval
+      parameters: [{ in: path, name: approvalID, required: true, schema: { type: string } }]
+      requestBody:
+        content: { application/json: { schema: { $ref: "#/components/schemas/ReasonInput" } } }
+      responses:
+        "200":
+          description: Disetujui
+          content: { application/json: { schema: { $ref: "#/components/schemas/ApprovalRequest" } } }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/v1/approvals/{approvalID}/reject:
+    post:
+      tags: [approvals]
+      operationId: rejectApproval
+      parameters: [{ in: path, name: approvalID, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ReasonInput" } } }
+      responses:
+        "200":
+          description: Ditolak
+          content: { application/json: { schema: { $ref: "#/components/schemas/ApprovalRequest" } } }
+
+  # ---------- plans ----------
+  /api/v1/plans:
+    get:
+      tags: [plans]
+      operationId: listPlans
+      responses:
+        "200":
+          description: Katalog paket
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Plan" } }
+    post:
+      tags: [plans]
+      operationId: createPlan
+      description: Superadmin saja.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, name, durationDays]
+              properties:
+                code: { type: string }
+                name: { type: string }
+                durationDays: { type: integer, minimum: 1 }
+                priceIdr: { type: integer, format: int64, minimum: 0 }
+      responses:
+        "201": { description: Paket dibuat, content: { application/json: { schema: { $ref: "#/components/schemas/Plan" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/plans/{planCode}:
+    patch:
+      tags: [plans]
+      operationId: updatePlan
+      description: Superadmin saja.
+      parameters: [{ in: path, name: planCode, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                durationDays: { type: integer, minimum: 1 }
+                priceIdr: { type: integer, format: int64, minimum: 0 }
+                active: { type: boolean }
+      responses:
+        "200": { description: Paket diperbarui, content: { application/json: { schema: { $ref: "#/components/schemas/Plan" } } } }
+
+  # ---------- documents ----------
+  /api/v1/documents:
+    get:
+      tags: [documents]
+      operationId: listDocuments
+      responses:
+        "200":
+          description: Dokumen (versi terbaru per kode)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Document" } }
+    post:
+      tags: [documents]
+      operationId: publishDocument
+      description: Superadmin saja. Kode yang sudah ada menghasilkan versi berikutnya.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, title, body]
+              properties:
+                code: { type: string }
+                title: { type: string }
+                category: { type: string }
+                body: { type: string }
+                required: { type: boolean }
+      responses:
+        "201": { description: Versi dipublikasikan, content: { application/json: { schema: { $ref: "#/components/schemas/Document" } } } }
+  /api/v1/documents/{code}:
+    patch:
+      tags: [documents]
+      operationId: setDocumentActive
+      parameters: [{ in: path, name: code, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [active], properties: { active: { type: boolean } } }
+      responses:
+        "200": { description: Status diperbarui, content: { application/json: { schema: { $ref: "#/components/schemas/Document" } } } }
+
+  # ---------- classes ----------
+  /api/v1/classes:
+    get:
+      tags: [members]
+      operationId: listClasses
+      parameters:
+        - { in: query, name: branch_id, schema: { type: string } }
+        - { in: query, name: from, schema: { type: string, format: date-time } }
+        - { in: query, name: to, schema: { type: string, format: date-time } }
+      responses:
+        "200": { description: Daftar kelas dengan hitungan booking, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/GymClass" } } } } } } }
+    post:
+      tags: [members]
+      operationId: createClass
+      description: Superadmin, area manager, admin cabang, front desk.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, branchId, capacity, startsAt, endsAt]
+              properties:
+                title: { type: string }
+                branchId: { type: string }
+                trainerId: { type: string }
+                capacity: { type: integer, minimum: 1 }
+                startsAt: { type: string, format: date-time }
+                endsAt: { type: string, format: date-time }
+                notes: { type: string }
+      responses:
+        "201": { description: Kelas dibuat, content: { application/json: { schema: { $ref: "#/components/schemas/GymClass" } } } }
+  /api/v1/classes/{classID}:
+    patch:
+      tags: [members]
+      operationId: updateClass
+      parameters: [{ in: path, name: classID, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { title: { type: string }, capacity: { type: integer }, startsAt: { type: string, format: date-time }, endsAt: { type: string, format: date-time }, notes: { type: string }, status: { type: string, enum: [SCHEDULED, CANCELLED] } } }
+      responses:
+        "200": { description: Diperbarui, content: { application/json: { schema: { $ref: "#/components/schemas/GymClass" } } } }
+  /api/v1/classes/{classID}/bookings:
+    get:
+      tags: [members]
+      operationId: classRoster
+      parameters: [{ in: path, name: classID, required: true, schema: { type: string } }]
+      responses:
+        "200":
+          description: Kelas + daftar booking
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  class: { $ref: "#/components/schemas/GymClass" }
+                  bookings: { type: array, items: { $ref: "#/components/schemas/ClassBooking" } }
+    post:
+      tags: [members]
+      operationId: bookClass
+      summary: Booking member ke kelas (BOOKED atau WAITLISTED bila penuh)
+      parameters: [{ in: path, name: classID, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [memberId], properties: { memberId: { type: string } } } } }
+      responses:
+        "201": { description: Booking dibuat, content: { application/json: { schema: { $ref: "#/components/schemas/ClassBooking" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/class-bookings/{bookingID}:
+    patch:
+      tags: [members]
+      operationId: updateClassBooking
+      summary: Batalkan (promosi waitlist otomatis) atau tandai hadir/tidak hadir
+      parameters: [{ in: path, name: bookingID, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [status], properties: { status: { type: string, enum: [CANCELLED, ATTENDED, NO_SHOW] } } }
+      responses:
+        "200":
+          description: "Untuk CANCELLED mengembalikan cancelled+promoted; untuk hadir/tidak mengembalikan booking."
+
+  # ---------- personal training ----------
+  /api/v1/pt-packages:
+    get:
+      tags: [staff]
+      operationId: listPTPackages
+      responses:
+        "200": { description: Katalog paket PT, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/PTPackage" } } } } } } }
+    post:
+      tags: [staff]
+      operationId: createPTPackage
+      description: Superadmin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, name, sessions]
+              properties:
+                code: { type: string }
+                name: { type: string }
+                sessions: { type: integer, minimum: 1 }
+                priceIdr: { type: integer, format: int64, minimum: 0 }
+      responses:
+        "201": { description: Dibuat, content: { application/json: { schema: { $ref: "#/components/schemas/PTPackage" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/pt-packages/{code}:
+    patch:
+      tags: [staff]
+      operationId: updatePTPackage
+      parameters: [{ in: path, name: code, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { name: { type: string }, sessions: { type: integer }, priceIdr: { type: integer, format: int64 }, active: { type: boolean } } }
+      responses:
+        "200": { description: Diperbarui, content: { application/json: { schema: { $ref: "#/components/schemas/PTPackage" } } } }
+  /api/v1/pt-sessions:
+    get:
+      tags: [staff]
+      operationId: listPTSessions
+      parameters:
+        - { in: query, name: branch_id, schema: { type: string } }
+        - { in: query, name: trainer_id, schema: { type: string } }
+        - { in: query, name: from, schema: { type: string, format: date-time } }
+        - { in: query, name: to, schema: { type: string, format: date-time } }
+      responses:
+        "200": { description: Daftar sesi PT, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/PTSession" } } } } } } }
+    post:
+      tags: [staff]
+      operationId: createPTSession
+      description: Superadmin, area manager, admin cabang, front desk. trainerId harus akun aktif berperan TRAINER.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [memberId, trainerId, branchId, startsAt, endsAt]
+              properties:
+                memberId: { type: string }
+                trainerId: { type: string }
+                branchId: { type: string }
+                packageCode: { type: string }
+                startsAt: { type: string, format: date-time }
+                endsAt: { type: string, format: date-time }
+                notes: { type: string }
+      responses:
+        "201": { description: Sesi dibuat, content: { application/json: { schema: { $ref: "#/components/schemas/PTSession" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/pt-sessions/{sessionID}:
+    patch:
+      tags: [staff]
+      operationId: updatePTSession
+      description: Manajer atau trainer pemilik sesi. Trainer hanya dapat mengubah status/catatan.
+      parameters: [{ in: path, name: sessionID, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                startsAt: { type: string, format: date-time }
+                endsAt: { type: string, format: date-time }
+                status: { type: string, enum: [SCHEDULED, COMPLETED, CANCELLED, NO_SHOW] }
+                notes: { type: string }
+      responses:
+        "200": { description: Diperbarui, content: { application/json: { schema: { $ref: "#/components/schemas/PTSession" } } } }
+  /api/v1/trainers:
+    get:
+      tags: [staff]
+      operationId: listTrainers
+      summary: Trainer aktif yang dapat dijadwalkan (sesuai scope)
+      responses:
+        "200": { description: Daftar trainer, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { type: object, properties: { id: { type: string }, name: { type: string }, branchScope: { type: array, items: { type: string } } } } } } } } } }
+
+  # ---------- shifts ----------
+  /api/v1/shifts:
+    get:
+      tags: [staff]
+      operationId: listShifts
+      summary: Jadwal shift sesuai scope dan rentang waktu
+      parameters:
+        - { in: query, name: branch_id, schema: { type: string } }
+        - { in: query, name: from, schema: { type: string, format: date-time } }
+        - { in: query, name: to, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: Daftar shift
+          content:
+            application/json:
+              schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Shift" } } } }
+    post:
+      tags: [staff]
+      operationId: createShift
+      description: Superadmin, area manager, admin cabang. staffId divalidasi ke akun staf aktif.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [staffId, branchId, startsAt, endsAt]
+              properties:
+                staffId: { type: string }
+                branchId: { type: string }
+                role: { type: string }
+                startsAt: { type: string, format: date-time }
+                endsAt: { type: string, format: date-time }
+                notes: { type: string }
+      responses:
+        "201": { description: Shift dibuat, content: { application/json: { schema: { $ref: "#/components/schemas/Shift" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/v1/shifts/{shiftID}:
+    patch:
+      tags: [staff]
+      operationId: updateShift
+      parameters: [{ in: path, name: shiftID, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role: { type: string }
+                startsAt: { type: string, format: date-time }
+                endsAt: { type: string, format: date-time }
+                notes: { type: string }
+                status: { type: string, enum: [SCHEDULED, CANCELLED] }
+      responses:
+        "200": { description: Shift diperbarui, content: { application/json: { schema: { $ref: "#/components/schemas/Shift" } } } }
+  /api/v1/staff/assignable:
+    get:
+      tags: [staff]
+      operationId: assignableStaff
+      summary: Staf aktif yang dapat dijadwalkan (sesuai scope actor)
+      responses:
+        "200":
+          description: Daftar staf
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        name: { type: string }
+                        role: { $ref: "#/components/schemas/Role" }
+                        branchScope: { type: array, items: { type: string } }
+
+  # ---------- staff ----------
+  /api/v1/staff:
+    get:
+      tags: [staff]
+      operationId: listStaff
+      description: Superadmin saja.
+      responses:
+        "200":
+          description: Daftar akun staf
+          content:
+            application/json:
+              schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/PublicUser" } } } }
+    post:
+      tags: [staff]
+      operationId: createStaff
+      description: Superadmin saja. Password minimal 12 karakter.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password, role]
+              properties:
+                name: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 12 }
+                role: { $ref: "#/components/schemas/Role" }
+                branchScope: { type: array, items: { type: string } }
+      responses:
+        "201": { description: Staf dibuat, content: { application/json: { schema: { $ref: "#/components/schemas/PublicUser" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/staff/{userID}:
+    patch:
+      tags: [staff]
+      operationId: updateStaff
+      parameters: [{ $ref: "#/components/parameters/userID" }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                role: { $ref: "#/components/schemas/Role" }
+                branchScope: { type: array, items: { type: string } }
+                active: { type: boolean }
+      responses:
+        "200": { description: Staf diperbarui, content: { application/json: { schema: { $ref: "#/components/schemas/PublicUser" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/staff/{userID}/password:
+    post:
+      tags: [staff]
+      operationId: setStaffPassword
+      parameters: [{ $ref: "#/components/parameters/userID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [password], properties: { password: { type: string, minLength: 12 } } }
+      responses:
+        "204": { description: Password direset }
+  /api/v1/staff/{userID}/mfa:
+    post:
+      tags: [staff]
+      operationId: enableStaffMFA
+      parameters: [{ $ref: "#/components/parameters/userID" }]
+      responses:
+        "200":
+          description: MFA aktif; secret ditampilkan sekali
+          content:
+            application/json:
+              schema: { type: object, properties: { secret: { type: string }, otpauthUrl: { type: string } } }
+    delete:
+      tags: [staff]
+      operationId: disableStaffMFA
+      parameters: [{ $ref: "#/components/parameters/userID" }]
+      responses:
+        "204": { description: MFA dimatikan }
+
+  # ---------- attendance (admin) ----------
+  /api/v1/visits:
+    get:
+      tags: [attendance]
+      operationId: listVisits
+      summary: Daftar kunjungan sesuai scope cabang
+      parameters:
+        - { in: query, name: branch_id, schema: { type: string } }
+        - { in: query, name: limit, schema: { type: integer } }
+      responses:
+        "200":
+          description: Daftar visit
+          content:
+            application/json:
+              schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/Visit" } } } }
+  /api/v1/visits/{visitID}/void:
+    post:
+      tags: [attendance]
+      operationId: voidVisit
+      summary: Koreksi/void sebuah visit
+      parameters: [{ in: path, name: visitID, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ReasonInput" } } }
+      responses:
+        "200": { description: Visit dikoreksi, content: { application/json: { schema: { $ref: "#/components/schemas/Visit" } } } }
+  /api/v1/devices:
+    get:
+      tags: [attendance]
+      operationId: listDevices
+      responses:
+        "200": { description: Daftar perangkat }
+    post:
+      tags: [attendance]
+      operationId: registerDevice
+      summary: Registrasi perangkat kiosk (superadmin); token tampil sekali
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, description: RegisterDeviceInput (lihat fase 8) } } }
+      responses:
+        "201": { description: Perangkat terdaftar }
+  /api/v1/devices/{deviceID}:
+    patch:
+      tags: [attendance]
+      operationId: updateDevice
+      summary: Konfigurasi/remote revoke/version policy perangkat
+      parameters: [{ in: path, name: deviceID, required: true, schema: { type: string } }]
+      requestBody:
+        content: { application/json: { schema: { type: object, description: UpdateDeviceInput } } }
+      responses:
+        "200": { description: Perangkat diperbarui }
+  /api/v1/members/{memberID}/biometric-subjects:
+    post:
+      tags: [attendance]
+      operationId: enrollBiometricSubject
+      summary: Enroll referensi template biometrik untuk member (tanpa raw image)
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, description: EnrollBiometricInput } } }
+      responses:
+        "201": { description: Subject terdaftar }
+  /api/v1/members/{memberID}/biometric-subjects/{reference}/revoke:
+    post:
+      tags: [attendance]
+      operationId: revokeBiometricSubject
+      parameters:
+        - { $ref: "#/components/parameters/memberID" }
+        - { in: path, name: reference, required: true, schema: { type: string } }
+      requestBody:
+        content: { application/json: { schema: { $ref: "#/components/schemas/ReasonInput" } } }
+      responses:
+        "200": { description: Subject dicabut }
+  /api/v1/members/{memberID}/access-codes:
+    post:
+      tags: [attendance]
+      operationId: issueAccessCode
+      summary: Terbitkan kode akses fallback (OTP/QR) untuk member
+      parameters: [{ $ref: "#/components/parameters/memberID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [branchId], properties: { branchId: { type: string } } }
+      responses:
+        "201": { description: Kode diterbitkan; nilai tampil sekali }
+
+  # ---------- kiosk (device bearer token) ----------
+  /api/v1/kiosk/access/evaluate:
+    post:
+      tags: [kiosk]
+      operationId: evaluateKioskAccess
+      security: [{ deviceBearer: [] }]
+      summary: Evaluasi keputusan akses dan catat check-in (idempotent per event)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, description: AccessEvaluationInput } } }
+      responses:
+        "200": { description: Keputusan akses (grant/deny) + visitId bila diterima }
+        "401": { $ref: "#/components/responses/Error" }
+  /api/v1/kiosk/access/fallback:
+    post:
+      tags: [kiosk]
+      operationId: evaluateFallbackAccess
+      security: [{ deviceBearer: [] }]
+      summary: Evaluasi akses via kode fallback (OTP/QR)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, description: FallbackAccessInput } } }
+      responses:
+        "200": { description: Keputusan akses }
+  /api/v1/kiosk/access/sync:
+    post:
+      tags: [kiosk]
+      operationId: syncKioskAccess
+      security: [{ deviceBearer: [] }]
+      summary: Sinkronisasi antrean event offline (maks 200)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                events: { type: array, maxItems: 200, items: { type: object } }
+      responses:
+        "200": { description: Hasil per event }
+  /api/v1/kiosk/entitlements:
+    get:
+      tags: [kiosk]
+      operationId: kioskEntitlements
+      security: [{ deviceBearer: [] }]
+      summary: Cache entitlement offline untuk perangkat
+      parameters:
+        - { in: query, name: device_id, schema: { type: string } }
+        - { in: query, name: branch_id, schema: { type: string } }
+      responses:
+        "200": { description: Daftar entitlement }
+  /api/v1/kiosk/heartbeat:
+    post:
+      tags: [kiosk]
+      operationId: kioskHeartbeat
+      security: [{ deviceBearer: [] }]
+      summary: Heartbeat device health + version policy
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, description: DeviceHeartbeatInput } } }
+      responses:
+        "200": { description: Status perangkat + updateRequired }
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: gymops_session
+      description: >
+        Session cookie HttpOnly. Permintaan mutasi (POST/PUT/PATCH/DELETE) wajib
+        menyertakan header `X-CSRF-Token` yang cocok dengan session.
+    deviceBearer:
+      type: http
+      scheme: bearer
+      description: Token perangkat kiosk pada header Authorization.
+
+  parameters:
+    memberID: { in: path, name: memberID, required: true, schema: { type: string } }
+    userID: { in: path, name: userID, required: true, schema: { type: string } }
+
+  responses:
+    Error:
+      description: Kesalahan
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    MemberEnvelope:
+      description: Member dengan status membership terbaru
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              member: { $ref: "#/components/schemas/Member" }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+    Role:
+      type: string
+      enum: [SUPERADMIN, AREA_MANAGER, BRANCH_ADMIN, FRONT_DESK, TRAINER]
+    Actor:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        branchScope: { type: array, items: { type: string } }
+    PublicUser:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        email: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        branchScope: { type: array, items: { type: string } }
+        mfaEnabled: { type: boolean }
+        active: { type: boolean }
+    Branch:
+      type: object
+      properties:
+        id: { type: string }
+        code: { type: string }
+        name: { type: string }
+        city: { type: string }
+        timezone: { type: string }
+        status: { type: string, enum: [ACTIVE, TEMPORARILY_CLOSED] }
+        capacity: { type: integer }
+    BranchList:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Branch" } }
+    Membership:
+      type: object
+      properties:
+        id: { type: string }
+        planCode: { type: string }
+        planName: { type: string }
+        status: { type: string, enum: [PENDING_CASH, SCHEDULED, ACTIVE, FROZEN, EXPIRED, CANCELLED] }
+        startsOn: { type: string, format: date-time }
+        expiresOn: { type: string, format: date-time }
+        cashConfirmed: { type: boolean }
+        cashConfirmedAt: { type: string, format: date-time }
+        frozenAt: { type: string, format: date-time }
+        freezeEndsOn: { type: string, format: date-time }
+        cancelledAt: { type: string, format: date-time }
+        inGrace: { type: boolean }
+    Member:
+      type: object
+      properties:
+        id: { type: string }
+        memberNumber: { type: string }
+        fullName: { type: string }
+        preferredName: { type: string }
+        phone: { type: string }
+        email: { type: string }
+        homeBranchId: { type: string }
+        status: { type: string, enum: [REGISTERED, ACTIVE, INACTIVE, SUSPENDED] }
+        registeredAt: { type: string, format: date-time }
+        firstActivatedAt: { type: string, format: date-time }
+        currentActiveSince: { type: string, format: date-time }
+        lastVisitAt: { type: string, format: date-time }
+        visits30Days: { type: integer }
+        retentionRisk: { type: string }
+        fingerprintState: { type: string, enum: [NOT_ENROLLED, ENROLLED, REVOKED] }
+        membership: { $ref: "#/components/schemas/Membership" }
+    RegisterMemberInput:
+      type: object
+      required: [fullName, phone, homeBranchId, planCode]
+      properties:
+        fullName: { type: string }
+        preferredName: { type: string }
+        phone: { type: string }
+        email: { type: string }
+        homeBranchId: { type: string }
+        planCode: { type: string }
+        startsOn: { type: string, format: date-time }
+        expiresOn: { type: string, format: date-time, description: opsional; dihitung dari durasi paket bila kosong }
+    CashConfirmation:
+      type: object
+      properties:
+        id: { type: string }
+        memberId: { type: string }
+        membershipId: { type: string }
+        branchId: { type: string }
+        actorId: { type: string }
+        amountIdr: { type: integer, format: int64 }
+        receiptNumber: { type: string }
+        notes: { type: string }
+        receivedAt: { type: string, format: date-time }
+        recordedAt: { type: string, format: date-time }
+        reversedAt: { type: string, format: date-time }
+        reversedBy: { type: string }
+        reversalReason: { type: string }
+    MemberProfile:
+      type: object
+      properties:
+        member: { $ref: "#/components/schemas/Member" }
+        homeBranch: { $ref: "#/components/schemas/Branch" }
+        cashConfirmations: { type: array, items: { $ref: "#/components/schemas/CashConfirmation" } }
+        timeline:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              type: { type: string }
+              label: { type: string }
+              detail: { type: string }
+              actorId: { type: string }
+              at: { type: string, format: date-time }
+    DashboardSummary:
+      type: object
+      properties:
+        activeMembers: { type: integer }
+        pendingCash: { type: integer }
+        visitsToday: { type: integer }
+        atRiskMembers: { type: integer }
+        cashConfirmedToday: { type: integer }
+        occupancy: { type: integer }
+        occupancyCapacity: { type: integer }
+        retentionRate: { type: number }
+    ApprovalRequest:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, example: cash.reversal }
+        status: { type: string, enum: [PENDING, APPROVED, REJECTED] }
+        subjectId: { type: string }
+        branchId: { type: string }
+        targetId: { type: string }
+        reason: { type: string }
+        requestedBy: { type: string }
+        requestedAt: { type: string, format: date-time }
+        decidedBy: { type: string }
+        decidedAt: { type: string, format: date-time }
+        decisionReason: { type: string }
+        metadata: { type: object, additionalProperties: true }
+    Plan:
+      type: object
+      properties:
+        code: { type: string }
+        name: { type: string }
+        durationDays: { type: integer }
+        priceIdr: { type: integer, format: int64 }
+        active: { type: boolean }
+    Document:
+      type: object
+      properties:
+        code: { type: string }
+        version: { type: integer }
+        title: { type: string }
+        category: { type: string }
+        body: { type: string }
+        required: { type: boolean }
+        checksum: { type: string }
+        active: { type: boolean }
+        publishedAt: { type: string, format: date-time }
+    MemberConsentStatus:
+      type: object
+      properties:
+        code: { type: string }
+        title: { type: string }
+        category: { type: string }
+        version: { type: integer }
+        required: { type: boolean }
+        status: { type: string, enum: [CONSENTED, SUPERSEDED, OUTSTANDING] }
+        consentedVersion: { type: integer }
+        consentedAt: { type: string, format: date-time }
+    Visit:
+      type: object
+      description: >
+        Kunjungan valid yang dibuat dari access grant. Skema field otoritatif ada
+        pada model fase 8-9; ringkasan di sini untuk referensi.
+      properties:
+        id: { type: string }
+        memberId: { type: string }
+        branchId: { type: string }
+        deviceId: { type: string }
+        source: { type: string }
+        occurredAt: { type: string, format: date-time }
+        status: { type: string, example: VALID }
+    ReasonInput:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string }
+    GymClass:
+      type: object
+      properties:
+        id: { type: string }
+        title: { type: string }
+        branchId: { type: string }
+        trainerId: { type: string }
+        trainerName: { type: string }
+        capacity: { type: integer }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time }
+        status: { type: string, enum: [SCHEDULED, CANCELLED] }
+        notes: { type: string }
+        bookedCount: { type: integer }
+        waitlistCount: { type: integer }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+    ClassBooking:
+      type: object
+      properties:
+        id: { type: string }
+        classId: { type: string }
+        memberId: { type: string }
+        memberName: { type: string }
+        status: { type: string, enum: [BOOKED, WAITLISTED, CANCELLED, ATTENDED, NO_SHOW] }
+        position: { type: integer }
+        bookedAt: { type: string, format: date-time }
+        decidedBy: { type: string }
+    PTPackage:
+      type: object
+      properties:
+        code: { type: string }
+        name: { type: string }
+        sessions: { type: integer }
+        priceIdr: { type: integer, format: int64 }
+        active: { type: boolean }
+    PTSession:
+      type: object
+      properties:
+        id: { type: string }
+        memberId: { type: string }
+        memberName: { type: string }
+        trainerId: { type: string }
+        trainerName: { type: string }
+        branchId: { type: string }
+        packageCode: { type: string }
+        packageName: { type: string }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time }
+        status: { type: string, enum: [SCHEDULED, COMPLETED, CANCELLED, NO_SHOW] }
+        notes: { type: string }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+    Shift:
+      type: object
+      properties:
+        id: { type: string }
+        staffId: { type: string }
+        staffName: { type: string }
+        branchId: { type: string }
+        role: { type: string }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time }
+        notes: { type: string }
+        status: { type: string, enum: [SCHEDULED, CANCELLED] }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+    AnalyticsSummary:
+      type: object
+      properties:
+        scope: { type: string }
+        generatedAt: { type: string, format: date-time }
+        totalMembers: { type: integer }
+        activeMembers: { type: integer }
+        pendingCash: { type: integer }
+        frozenMembers: { type: integer }
+        expiringSoon: { type: integer }
+        retentionRate: { type: number }
+        churnRate: { type: number }
+        atRisk: { type: integer }
+        riskBreakdown: { type: object, additionalProperties: { type: integer } }
+        revenueThisMonthIdr: { type: integer, format: int64 }
+        revenueLastMonthIdr: { type: integer, format: int64 }
+        revenueTrend:
+          type: array
+          items:
+            type: object
+            properties:
+              month: { type: string }
+              amountIdr: { type: integer, format: int64 }
+        visitsToday: { type: integer }
+        uniqueVisitorsToday: { type: integer }
+        visitsTrend:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string }
+              count: { type: integer }
+        branches:
+          type: array
+          nullable: true
+          items:
+            type: object
+            properties:
+              branchId: { type: string }
+              branchName: { type: string }
+              activeMembers: { type: integer }
+              visitsToday: { type: integer }
+              revenueThisMonthIdr: { type: integer, format: int64 }

@@ -1,0 +1,22 @@
+# Local build and dependency outputs
+web/node_modules/
+web/dist/
+server/.gocache/
+android-kiosk/.gradle/
+android-kiosk/build/
+android-kiosk/app/build/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.local
+*.keystore
+*.jks
+
+# IDE and OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

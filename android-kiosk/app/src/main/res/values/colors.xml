@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="gymops_background">#F4F7F5</color>
+    <color name="gymops_primary">#0A6B4F</color>
+    <color name="gymops_on_primary">#FFFFFF</color>
+    <color name="gymops_text">#10231C</color>
+    <color name="gymops_muted">#52645D</color>
+    <color name="gymops_success">#087A55</color>
+    <color name="gymops_warning">#8A5500</color>
+    <color name="gymops_error">#B42318</color>
+</resources>
